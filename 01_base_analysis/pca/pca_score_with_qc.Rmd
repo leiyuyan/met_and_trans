@@ -1,0 +1,171 @@
+---
+title: "代谢组 PCA 得分图（含 QC，Rmd 版）"
+author: "yanleiyu"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    fig_width: 7.2
+    fig_height: 6.5
+    toc: yes
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+suppressPackageStartupMessages(library(ggplot2))
+```
+
+# 0. 清除环境变量
+
+开始前清除环境中的所有变量，避免上次运行或交互操作残留的对象干扰本次分析：
+
+```{r clear_env}
+rm(list = ls(all.names = TRUE))   # 删除全局环境中所有对象(含隐藏对象)
+cat("环境已清空, 当前对象数:", length(ls(all.names = TRUE)), "\n")
+```
+
+本脚本为 `pca_score_with_qc.R` 的 Rmd 版本，建模约定与该脚本完全一致：
+
+- 读入必须 `quote = ""`（代谢物 name 列含双引号，默认读入会丢行 2978/4148）；
+- 原始峰面积，不做归一化；先剔除含 NA / 全零 / 零方差的代谢物，
+  再 `log2(x + eps)`，其中 `eps = 最小正值 / 2`；
+- PCA 用 base R `prcomp(t(X), center = TRUE, scale. = TRUE)`，
+  即 UV scaling（autoscale = 中心化 + ÷sd），样本为行；
+- 15 个样本（12 生物 + 3 QC）全部参与建模，QC 单独一组（灰色）；
+- 各组（含 QC）画 95% 数据椭圆，面板字母 "a"。
+
+# 1. 参数与路径
+
+```{r params}
+ADD_TAG <- TRUE   # 是否在图上加面板字母 "a" (需 ggplot2 >= 3.5)
+
+base_dir <- "/vol1/cuipeng_group/yanleiyu/workspace/02cmh_trans_met/met/metab_corrected"
+in_file  <- file.path(base_dir, "data", "metabolites_exp.xls")
+out_dir  <- file.path(base_dir, "out", "03_pca")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# 2. 读入与过滤（保留 QC 列）
+
+```{r read_filter}
+dat <- read.delim(in_file, header = TRUE, sep = "\t",
+                  check.names = FALSE, quote = "")   # 关键: quote=""
+all_cols <- setdiff(colnames(dat), c("ID", "name")) # 保留 QC 列
+stopifnot(length(all_cols) == 15)                   # 12 生物 + 3 QC
+
+X <- as.matrix(dat[, all_cols]); rownames(X) <- dat$ID
+storage.mode(X) <- "double"
+
+# 缺失值检测（过滤前统计）
+na_row_n <- sum(rowSums(is.na(X)) > 0)
+cat(sprintf("含NA的代谢物行数: %d / %d, NA单元格总数: %d\n",
+            na_row_n, nrow(X), sum(is.na(X))))
+
+X <- X[rowSums(is.na(X)) == 0, ]        # 剔除含 NA 行
+X <- X[rowSums(X > 0) > 0, ]            # 剔除全零行
+X <- X[apply(X, 1, sd) > 0, ]           # 剔除零方差行
+cat(sprintf("保留代谢物 %d 个\n", nrow(X)))
+
+# log2 变换: eps 取最小正值的一半（对齐 pca_score_with_qc.R）
+eps <- min(X[X > 0]) / 2
+L   <- log2(X + eps)
+```
+
+# 3. 分组（4 生物组 + QC 组）
+
+```{r grouping}
+is_qc   <- grepl("^QC", all_cols)                    # 凡 "QC" 开头列均为 QC
+grp_raw <- ifelse(is_qc, "QC", sub("_rep[1-3]$", "", all_cols))
+grp <- factor(grp_raw, levels = c("WT_0H", "WT_12H", "OE_0H", "OE_12H", "QC"))
+stopifnot(!any(is.na(grp)))
+print(table(grp))
+
+group_df <- data.frame(sample = all_cols, group = as.character(grp),
+                       stringsAsFactors = FALSE)
+write.table(group_df, file.path(out_dir, "group_info.csv"),
+            sep = ",", row.names = FALSE, quote = FALSE)
+```
+
+# 4. PCA（log2 + UV 标度 + prcomp，含 QC）
+
+```{r pca}
+# summary(pc)$importance
+pc <- prcomp(t(L), center = TRUE, scale. = TRUE)  # 样本为行; log2 数据, UV 标度
+var_pct <- 100 * pc$sdev^2 / sum(pc$sdev^2)       # 各主成分方差解释率
+cat(sprintf("PC1 = %.2f%%, PC2 = %.2f%%\n", var_pct[1], var_pct[2]))
+t1 <- pc$x[, 1]; t2 <- pc$x[, 2]
+
+scores <- data.frame(sample = names(t1), PC1 = t1, PC2 = t2,
+                     group = as.character(grp))
+write.csv(scores, file.path(out_dir, "pca_scores_with_qc.csv"), row.names = FALSE)
+```
+
+# 5. 95% 数据椭圆（含 QC）
+
+```{r ellipse}
+ellipse95 <- function(pts, gname) {
+  ctr <- colMeans(pts)
+  S   <- cov(pts)                              # 2x2 协方差
+  e   <- eigen(S, symmetric = TRUE)
+  lam <- pmax(e$values, 0)                    # 防止数值负特征值
+  k   <- qchisq(0.95, df = 2)                 # 5.991
+  a   <- sqrt(k * lam[1]); b <- sqrt(k * lam[2])
+  ang <- atan2(e$vectors[2, 1], e$vectors[1, 1])
+  th  <- seq(0, 2 * pi, length.out = 200)
+  x0  <- a * cos(th); y0 <- b * sin(th)
+  data.frame(x = x0 * cos(ang) - y0 * sin(ang) + ctr[1],
+             y = x0 * sin(ang) + y0 * cos(ang) + ctr[2],
+             grp = gname)
+}
+df  <- data.frame(t1 = t1, t2 = t2, grp = grp)
+ell <- do.call(rbind, lapply(levels(grp), function(g) {
+  pts <- df[df$grp == g, c("t1", "t2")]
+  if (nrow(pts) < 3) return(NULL)
+  ellipse95(pts, g)
+}))
+stopifnot(!is.null(ell))
+```
+
+# 6. 绘图（QC 用灰色）
+
+```{r score_plot, fig.width=7.2, fig.height=6.5}
+cols <- c(WT_0H = "#E64B35", WT_12H = "#4DBBD5",
+          OE_0H = "#00A087", OE_12H = "#8458B3",
+          QC    = "#7F7F7F")
+
+p <- ggplot() +
+  geom_path(data = ell, aes(x = x, y = y, colour = grp), linewidth = 1) +
+  geom_point(data = df, aes(x = t1, y = t2, colour = grp),
+             shape = 16, size = 2.8) +                 # 小圆点
+  scale_colour_manual(values = cols) +
+  scale_x_continuous(labels = function(v) sprintf("%.2f", v)) +
+  scale_y_continuous(labels = function(v) sprintf("%.2f", v)) +
+  labs(x = sprintf("PC1 (%.2f%%)", var_pct[1]),
+       y = sprintf("PC2 (%.2f%%)", var_pct[2])) +
+  theme_bw(base_size = 14) +
+  theme(panel.grid = element_blank(),
+        panel.border = element_rect(colour = "black", linewidth = 1),
+        legend.position = "top",
+        legend.key = element_blank(),
+        legend.title = element_blank())
+if (ADD_TAG) p <- p + labs(tag = "a") +
+  theme(plot.tag = element_text(size = 18, face = "bold"))
+
+print(p)
+
+out_png <- file.path(out_dir, "pca_score_with_qc_rmd.png")
+ggsave(out_png, p, width = 7.2, height = 6.5, dpi = 300)
+out_pdf <- file.path(out_dir, "pca_score_with_qc_rmd.pdf")
+ggsave(out_pdf, p, width = 7.2, height = 6.5)
+cat("完成! 图已保存: ", out_png, " 和 ", out_pdf, "\n", sep = "")
+```
+
+# 7. 结果解读提示
+
+- QC（灰色）聚得越紧 => 仪器越稳定，数据可信；
+- 四个生物组（WT/OE × 0H/12H）沿 PC1/PC2 的分离情况反映处理效应；
+- 离主簇很远的实验样本需复核；
+- PC1/PC2 解释率过低时考虑高阶成分或 OPLS-DA。
+
+```{r save_session, include=FALSE}
+sessionInfo()
+```
